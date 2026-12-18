@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tetris Retro Pro</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #1a1a1a;
+            color: #fff;
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+        }
+        #game-wrapper {
+            position: relative;
+            display: flex;
+            align-items: flex-start;
+        }
+        canvas {
+            border: 4px solid #fff;
+            background-color: #000;
+            box-shadow: 0 0 20px rgba(0,0,0,0.8);
+        }
+        #sidebar {
+            margin-left: 20px;
+            padding: 12px 15px;
+            background: #333;
+            border: 4px solid #fff;
+            min-width: 140px;
+            box-sizing: border-box;
+            height: 408px;              /* gleich hoch wie das Spielfeld (400px + 2x4px Rahmen) */
+            display: flex;
+            flex-direction: column;
+        }
+        #restartButton { margin-top: auto; }
+        .stat-label { font-size: 14px; color: #aaa; text-transform: uppercase; }
+        .stat-value { font-size: 26px; margin-bottom: 14px; display: block; color: #0f0; }
+        button {
+            width: 100%;
+            padding: 12px;
+            font-size: 16px;
+            cursor: pointer;
+            background-color: #fff;
+            color: #000;
+            border: none;
+            font-weight: bold;
+            text-transform: uppercase;
+        }
+        button:hover { background-color: #ccc; }
+
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 10;
+            text-align: center;
+        }
+        #overlay h2 { font-size: 40px; color: #0f0; margin-bottom: 10px; }
+        #overlay p { margin-bottom: 30px; color: #ccc; }
+    </style>
+</head>
+<body>
+    <h1 style="margin-bottom: 10px;">TETRIS RETRO</h1>
+
+    <div id="game-wrapper">
+        <div id="overlay">
+            <h2>READY?</h2>
+            <p>Klicke auf Start,<br>um Musik & Spiel zu aktivieren</p>
+            <button id="startButton" style="width: 200px;">START</button>
+        </div>
+
+        <canvas id="gameCanvas" width="200" height="400"></canvas>
+
+        <div id="sidebar">
+            <span class="stat-label">SCORE</span>
+            <span id="score" class="stat-value">0</span>
+            <span class="stat-label">LINES</span>
+            <span id="lines" class="stat-value">0</span>
+            <span class="stat-label">LEVEL</span>
+            <span id="level" class="stat-value">1</span>
+            <span class="stat-label">NEXT</span>
+            <canvas id="nextCanvas" width="80" height="64" style="border:2px solid #666; margin-bottom:14px; box-shadow:none; align-self:flex-start;"></canvas>
+            <span class="stat-label">SOUND (M)</span>
+            <span id="soundName" class="stat-value" style="font-size:16px">GAME BOY</span>
+            <button id="restartButton">RESTART</button>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const grid = 20;
+        const cols = canvas.width / grid;
+        const rows = canvas.height / grid;
+
+        let score = 0, lines = 0, level = 1, fallSpeed = 1000;
+        let dropCounter = 0, lastTime = 0, isPaused = false, gameStarted = false;
+        let rafId = null;
+
+        // =====================================================
+        // AUDIO ENGINE – Game-Boy-Stil (Pulse-Wellen + Dreieck-Bass)
+        // =====================================================
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // Master-Bus
+        const masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.9;
+        masterGain.connect(audioCtx.destination);
+        const masterBus = masterGain;
+
+        // Pulse-Wellen mit einstellbarem Tastverhältnis (0.5 = Square, 0.25 = dünner Klang)
+        const pulseWaves = {};
+        function getPulse(duty) {
+            if (pulseWaves[duty]) return pulseWaves[duty];
+            const n = 64;
+            const real = new Float32Array(n);
+            const imag = new Float32Array(n);
+            for (let k = 1; k < n; k++) {
+                real[k] = 2 * Math.sin(2 * Math.PI * k * duty) / (Math.PI * k);
+                imag[k] = 2 * (1 - Math.cos(2 * Math.PI * k * duty)) / (Math.PI * k);
+            }
+            pulseWaves[duty] = audioCtx.createPeriodicWave(real, imag);
+            return pulseWaves[duty];
+        }
+
+        const midiHz = m => 440 * Math.pow(2, (m - 69) / 12);
+
+        // Einzelner Ton mit Hüllkurve (optional mit Pitch-Slide)
+        function blip({ at, duty = 0.5, wave = null, f0, f1 = f0, dur = 0.05, vol = 0.1, attack = 0.005 }) {
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            if (wave) osc.type = wave; else osc.setPeriodicWave(getPulse(duty));
+            osc.frequency.setValueAtTime(f0, at);
+            if (f1 !== f0) osc.frequency.exponentialRampToValueAtTime(f1, at + dur);
+            gain.gain.setValueAtTime(0.0001, at);
+            gain.gain.linearRampToValueAtTime(vol, at + attack);
+            gain.gain.setValueAtTime(vol, at + Math.max(attack, dur * 0.6));
+            gain.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+            osc.connect(gain);
+            gain.connect(masterBus);
+            osc.start(at);
+            osc.stop(at + dur + 0.02);
+        }
+
+        function playNoiseThump(duration = 0.07, volume = 0.18) {
+            const bufferSize = Math.floor(audioCtx.sampleRate * duration);
+            const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            const data = buffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) {
+                data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.35));
+            }
+            const noise = audioCtx.createBufferSource();
+            const filter = audioCtx.createBiquadFilter();
+            const gain = audioCtx.createGain();
+            const now = audioCtx.currentTime;
+            noise.buffer = buffer;
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(1200, now);
+            filter.frequency.exponentialRampToValueAtTime(200, now + duration);
+            gain.gain.setValueAtTime(volume, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+            noise.connect(filter);
+            filter.connect(gain);
+            gain.connect(masterBus);
+            noise.start(now);
+        }
+
+        // --- Soundeffekte (kurze 8-Bit-Blips wie beim Game-Boy-Original) ---
+        function playSound(type, arg) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const now = audioCtx.currentTime;
+
+            if (type === 'move') {
+                // kurzer, tiefer Tick
+                blip({ at: now, duty: 0.5, f0: 196, dur: 0.035, vol: 0.07 });
+            } else if (type === 'rotate') {
+                // schneller aufsteigender Chirp
+                blip({ at: now, duty: 0.25, f0: 440, f1: 880, dur: 0.06, vol: 0.08 });
+            } else if (type === 'drop') {
+                // Aufsetzen / Hard Drop: dumpfer Thump
+                blip({ at: now, duty: 0.5, f0: 140, f1: 45, dur: 0.1, vol: 0.2 });
+                playNoiseThump(0.07, 0.16);
+            } else if (type === 'line') {
+                const count = arg || 1;
+                if (count >= 4) {
+                    // TETRIS: längere, hellere Fanfare
+                    const seq = [72, 76, 79, 84, 88, 91, 96, 100, 96, 100, 103, 108];
+                    seq.forEach((m, i) => {
+                        blip({ at: now + i * 0.05, duty: 0.25, f0: midiHz(m), dur: 0.08, vol: 0.09 });
+                        blip({ at: now + i * 0.05, duty: 0.5, f0: midiHz(m - 12), dur: 0.08, vol: 0.05 });
+                    });
+                } else {
+                    // 1-3 Linien: schneller aufsteigender Lauf
+                    const seq = [72, 76, 79, 84, 88, 91, 96].slice(0, 4 + count);
+                    seq.forEach((m, i) => {
+                        blip({ at: now + i * 0.04, duty: 0.5, f0: midiHz(m), dur: 0.07, vol: 0.09 });
+                    });
+                }
+            } else if (type === 'gameover') {
+                // stufenweise fallende Tonfolge
+                for (let i = 0; i < 24; i++) {
+                    blip({ at: now + i * 0.06, duty: 0.5, f0: midiHz(84 - i * 2), dur: 0.07, vol: 0.1 });
+                }
+                blip({ at: now + 1.45, duty: 0.5, f0: midiHz(36), f1: midiHz(30), dur: 0.5, vol: 0.12 });
+            }
+        }
+
+        // =====================================================
+        // MUSIK: Korobeiniki (Tetris Type A)
+        // Lead = Pulse 50 %, Begleitung = Dreieck-Bass (tiefer Grundton / Oktave im Wechsel)
+        // =====================================================
+        const BPM = 150;
+        const beatSec = 60 / BPM;
+        const R = 0;
+        const E5 = 76, B4 = 71, C5 = 72, D5 = 74, A4 = 69, F5 = 77, A5 = 81, G5 = 79, Gs4 = 68, Gs5 = 80;
+
+        // [MIDI-Note, Beats]   (0 = Pause)
+        const leadPattern = [
+            // --- Teil A ---
+            [E5, 1], [B4, 0.5], [C5, 0.5], [D5, 1], [C5, 0.5], [B4, 0.5],      // 1
+            [A4, 1], [A4, 0.5], [C5, 0.5], [E5, 1], [D5, 0.5], [C5, 0.5],      // 2
+            [B4, 1.5], [C5, 0.5], [D5, 1], [E5, 1],                            // 3
+            [C5, 1], [A4, 1], [A4, 1], [R, 1],                                 // 4
+            [D5, 1.5], [F5, 0.5], [A5, 1], [G5, 0.5], [F5, 0.5],               // 5
+            [E5, 1.5], [C5, 0.5], [E5, 1], [D5, 0.5], [C5, 0.5],               // 6
+            [B4, 1.5], [C5, 0.5], [D5, 1], [E5, 1],                            // 7
+            [C5, 1], [A4, 1], [A4, 2],                                         // 8
+            // --- Teil B ---
+            [E5, 2], [C5, 2],                                                  // 9
+            [D5, 2], [B4, 2],                                                  // 10
+            [C5, 2], [A4, 2],                                                  // 11
+            [Gs4, 4],                                                          // 12
+            [E5, 2], [C5, 2],                                                  // 13
+            [D5, 2], [B4, 2],                                                  // 14
+            [C5, 1], [E5, 1], [A5, 2],                                         // 15
+            [Gs5, 4]                                                           // 16
+        ];
+
+        // Bass-Grundton pro Takt (MIDI): E, Am, E/G#, Am, Dm, C, E/G#, Am | Am, E/G#, Am, E, Am, E/G#, Am, E
+        const barRoots = [40, 45, 44, 45, 50, 48, 44, 45,
+                          45, 44, 45, 40, 45, 44, 45, 40];
+        const LOOP_BEATS = barRoots.length * 4;
+
+        // Sequenzen mit Startzeit in Beats vorberechnen
+        const leadSeq = [];
+        let tBeat = 0;
+        leadPattern.forEach(([midi, beats]) => {
+            if (midi > 0) leadSeq.push({ beat: tBeat, midi, beats });
+            tBeat += beats;
+        });
+
+        const bassSeq = [];
+        barRoots.forEach((root, bar) => {
+            for (let i = 0; i < 8; i++) {
+                bassSeq.push({ beat: bar * 4 + i * 0.5, midi: root + (i % 2 ? 12 : 0), beats: 0.5 });
+            }
+        });
+
+        // --- Karplus-Strong: echte gezupfte Saite (einmal pro Ton vorberechnet) ---
+        const pluckCache = {};
+        function getPluck(midi, kind) {
+            const key = kind + midi;
+            if (pluckCache[key]) return pluckCache[key];
+            const sr = audioCtx.sampleRate;
+            const freq = midiHz(midi);
+            const lead = kind === 'lead';
+            const len = Math.floor(sr * (lead ? 1.8 : 0.6));
+            const buf = audioCtx.createBuffer(1, len, sr);
+            const d = buf.getChannelData(0);
+
+            const N = sr / freq - 0.5;            // Mittelungsfilter verzögert um 0.5 Sample
+            const Ni = Math.floor(N), frac = N - Ni;
+            const decay = lead ? 0.9988 : 0.9965;  // Abklingen der Saite
+            const bright = lead ? 0.8 : 0.9;     // Glättung der Anregung (hoch = dunkler)
+
+            // Anregung: leicht geglättetes Rauschen = Anschlag des Plektrons
+            let prev = 0;
+            for (let i = 0; i < Ni + 3; i++) {
+                const r = Math.random() * 2 - 1;
+                prev = prev * bright + r * (1 - bright);
+                d[i] = prev;
+            }
+            for (let n = Ni + 3; n < len; n++) {
+                const x1 = d[n - Ni] * (1 - frac) + d[n - Ni - 1] * frac;
+                const x2 = d[n - Ni - 1] * (1 - frac) + d[n - Ni - 2] * frac;
+                d[n] = decay * 0.5 * (x1 + x2);
+            }
+            let peak = 0;
+            for (let i = 0; i < len; i++) peak = Math.max(peak, Math.abs(d[i]));
+            if (peak > 0) for (let i = 0; i < len; i++) d[i] /= peak;
+            pluckCache[key] = buf;
+            return buf;
+        }
+
+        function playPluck(midi, kind, at, gateSec, vol) {
+            const src = audioCtx.createBufferSource();
+            const gain = audioCtx.createGain();
+            src.buffer = getPluck(midi, kind);
+            gain.gain.setValueAtTime(vol, at);
+            gain.gain.setValueAtTime(vol, at + Math.max(0.01, gateSec - 0.04));
+            gain.gain.linearRampToValueAtTime(0.0001, at + gateSec);   // Saite wird abgedämpft
+            src.connect(gain);
+            gain.connect(masterBus);
+            src.start(at);
+            src.stop(at + gateSec + 0.02);
+        }
+
+        // --- Klangstile (Taste M zum Umschalten) ---
+        const SOUND_STYLES = [
+            { id: 'gameboy', name: 'GAME BOY' },
+            { id: 'nes',     name: 'NES' },
+            { id: 'weich',   name: 'WEICH' },
+            { id: 'pluck',   name: 'SAITE' }
+        ];
+        let soundStyle = 0;
+        function cycleSoundStyle() {
+            soundStyle = (soundStyle + 1) % SOUND_STYLES.length;
+            document.getElementById('soundName').innerText = SOUND_STYLES[soundStyle].name;
+        }
+
+        // Ton mit weich abfallender Hüllkurve (Chiptune-typisch: Lautstärke sinkt während des Tons)
+        function envTone({ at, duty = 0.5, wave = null, freq, gate, vol, sustain = 0.5, attack = 0.004 }) {
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            if (wave) osc.type = wave; else osc.setPeriodicWave(getPulse(duty));
+            osc.frequency.setValueAtTime(freq, at);
+            gain.gain.setValueAtTime(0.0001, at);
+            gain.gain.linearRampToValueAtTime(vol, at + attack);
+            gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol * sustain), at + gate * 0.9);
+            gain.gain.linearRampToValueAtTime(0.0001, at + gate);
+            osc.connect(gain);
+            gain.connect(masterBus);
+            osc.start(at);
+            osc.stop(at + gate + 0.02);
+        }
+
+        function playLeadNote(midi, beats, at) {
+            const gate = Math.max(0.08, beats * beatSec * 0.95);
+            const f = midiHz(midi);
+            switch (SOUND_STYLES[soundStyle].id) {
+                case 'gameboy': envTone({ at, duty: 0.5,  freq: f, gate, vol: 0.05, sustain: 0.45 }); break;
+                case 'nes':     envTone({ at, duty: 0.25, freq: f, gate, vol: 0.055, sustain: 0.35 }); break;
+                case 'weich':   envTone({ at, wave: 'triangle', freq: f, gate, vol: 0.13, sustain: 0.3, attack: 0.01 }); break;
+                case 'pluck':   playPluck(midi, 'lead', at, gate, 0.2); break;
+            }
+        }
+
+        function playBassNote(midi, beats, at) {
+            const gate = beats * beatSec * 0.85;
+            const f = midiHz(midi);
+            switch (SOUND_STYLES[soundStyle].id) {
+                case 'gameboy': envTone({ at, duty: 0.25, freq: f, gate, vol: 0.05, sustain: 0.2 }); break;
+                case 'nes':     envTone({ at, wave: 'triangle', freq: f, gate, vol: 0.16, sustain: 0.5 }); break;
+                case 'weich':   envTone({ at, wave: 'sine', freq: f, gate, vol: 0.2, sustain: 0.2, attack: 0.008 }); break;
+                case 'pluck':   playPluck(midi, 'bass', at, gate, 0.4); break;
+            }
+        }
+
+        let musicTimer = null;
+        let leadIdx = 0, bassIdx = 0;
+        let leadBase = 0, bassBase = 0;
+        let pauseMark = 0;
+        const LOOKAHEAD = 0.15;
+
+        function musicTick() {
+            if (!gameStarted) return;
+            if (isPaused) {
+                if (!pauseMark) pauseMark = audioCtx.currentTime;
+                return;
+            }
+            if (pauseMark) {
+                const shift = audioCtx.currentTime - pauseMark;
+                leadBase += shift; bassBase += shift;
+                pauseMark = 0;
+            }
+            const horizon = audioCtx.currentTime + LOOKAHEAD;
+
+            while (leadBase + leadSeq[leadIdx].beat * beatSec < horizon) {
+                const n = leadSeq[leadIdx];
+                playLeadNote(n.midi, n.beats, leadBase + n.beat * beatSec);
+                if (++leadIdx >= leadSeq.length) { leadIdx = 0; leadBase += LOOP_BEATS * beatSec; }
+            }
+            while (bassBase + bassSeq[bassIdx].beat * beatSec < horizon) {
+                const n = bassSeq[bassIdx];
+                playBassNote(n.midi, n.beats, bassBase + n.beat * beatSec);
+                if (++bassIdx >= bassSeq.length) { bassIdx = 0; bassBase += LOOP_BEATS * beatSec; }
+            }
+        }
+
+        function startMusic() {
+            stopMusic();
+            leadIdx = 0; bassIdx = 0; pauseMark = 0;
+            leadSeq.forEach(n => getPluck(n.midi, 'lead'));
+            bassSeq.forEach(n => getPluck(n.midi, 'bass'));
+            leadBase = bassBase = audioCtx.currentTime + 0.1;
+            musicTimer = setInterval(musicTick, 25);
+        }
+
+        function stopMusic() {
+            if (musicTimer) {
+                clearInterval(musicTimer);
+                musicTimer = null;
+            }
+        }
+
+
+        // --- GAME LOGIC ---
+        const tetrominos = {
+            'I': [[1, 1, 1, 1]], 'O': [[1, 1], [1, 1]], 'T': [[0, 1, 0], [1, 1, 1]],
+            'S': [[0, 1, 1], [1, 1, 0]], 'Z': [[1, 1, 0], [0, 1, 1]],
+            'J': [[1, 0, 0], [1, 1, 1]], 'L': [[0, 0, 1], [1, 1, 1]]
+        };
+        const tetrominoColors = {
+            'I': 'cyan', 'O': 'yellow', 'T': 'purple', 'S': 'green', 'Z': 'red', 'J': 'blue', 'L': 'orange'
+        };
+
+        let board = createBoard(cols, rows);
+        let currentPiece = createPiece();
+        let nextPiece = createPiece();
+
+        function createBoard(c, r) { return Array(r).fill().map(() => Array(c).fill(0)); }
+
+        function createPiece() {
+            const types = Object.keys(tetrominos);
+            const type = types[Math.floor(Math.random() * types.length)];
+            const piece = tetrominos[type];
+            return {
+                piece: piece.map(row => [...row]),
+                color: tetrominoColors[type],
+                x: Math.floor(cols / 2) - Math.floor(piece[0].length / 2),
+                y: 0
+            };
+        }
+
+        function collide(board, piece) {
+            for (let y = 0; y < piece.piece.length; y++) {
+                for (let x = 0; x < piece.piece[y].length; x++) {
+                    if (piece.piece[y][x]) {
+                        const bX = piece.x + x;
+                        const bY = piece.y + y;
+                        if (bX < 0 || bX >= cols || bY >= rows || (bY >= 0 && board[bY][bX])) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        function merge(board, piece) {
+            piece.piece.forEach((row, y) => {
+                row.forEach((val, x) => {
+                    if (val && piece.y + y >= 0) board[piece.y + y][piece.x + x] = piece.color;
+                });
+            });
+        }
+
+        function rotateMatrix(matrix) {
+            const N = matrix.length, M = matrix[0].length;
+            const res = Array.from({ length: M }, () => Array(N).fill(0));
+            for (let y = 0; y < N; y++) {
+                for (let x = 0; x < M; x++) res[x][N - 1 - y] = matrix[y][x];
+            }
+            return res;
+        }
+
+        function rotate() {
+            const prevPiece = currentPiece.piece;
+            const prevX = currentPiece.x;
+            currentPiece.piece = rotateMatrix(currentPiece.piece);
+
+            if (collide(board, currentPiece)) {
+                let found = false;
+                for (let dx = 1; dx <= 2; dx++) {
+                    currentPiece.x = prevX + dx;
+                    if (!collide(board, currentPiece)) { found = true; break; }
+                    currentPiece.x = prevX - dx;
+                    if (!collide(board, currentPiece)) { found = true; break; }
+                }
+                if (!found) {
+                    currentPiece.piece = prevPiece;
+                    currentPiece.x = prevX;
+                    return;
+                }
+            }
+            playSound('rotate');
+        }
+
+        function move(dir) {
+            currentPiece.x += dir;
+            if (collide(board, currentPiece)) currentPiece.x -= dir;
+            else playSound('move');
+        }
+
+        function softDrop() {
+            currentPiece.y++;
+            if (collide(board, currentPiece)) {
+                currentPiece.y--;
+                merge(board, currentPiece);
+                const cleared = removeLines();
+                if (cleared === 0) playSound('drop');
+                currentPiece = nextPiece; nextPiece = createPiece(); drawNext();
+                if (collide(board, currentPiece)) gameOver();
+            }
+            dropCounter = 0;
+        }
+
+        function hardDrop() {
+            while (!collide(board, currentPiece)) currentPiece.y++;
+            currentPiece.y--;
+            merge(board, currentPiece);
+            const cleared = removeLines();
+            currentPiece = nextPiece; nextPiece = createPiece(); drawNext();
+            if (collide(board, currentPiece)) {
+                gameOver();
+                return;
+            }
+            if (cleared === 0) playSound('drop');
+            dropCounter = 0;
+        }
+
+        function removeLines() {
+            let count = 0;
+            for (let y = rows - 1; y >= 0; y--) {
+                if (board[y].every(cell => cell !== 0)) {
+                    board.splice(y, 1);
+                    board.unshift(Array(cols).fill(0));
+                    count++;
+                    y++;
+                }
+            }
+            if (count > 0) {
+                lines += count;
+                score += [0, 100, 300, 500, 800][count] || 1000;
+                level = Math.floor(lines / 10) + 1;
+                fallSpeed = Math.max(100, 1000 - (level - 1) * 100);
+                playSound('line', count);
+                updateUI();
+            }
+            return count;
+        }
+
+        function updateUI() {
+            document.getElementById('score').innerText = score;
+            document.getElementById('lines').innerText = lines;
+            document.getElementById('level').innerText = level;
+        }
+
+        function gameOver() {
+            isPaused = true;
+            gameStarted = false;
+            stopMusic();
+            if (rafId) cancelAnimationFrame(rafId);
+            playSound('gameover');
+            draw();
+            ctx.fillStyle = 'rgba(255,0,0,0.5)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = 'white';
+            ctx.font = '30px Arial';
+            ctx.textAlign = 'center';
+            ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2);
+        }
+
+        function drawNext() {
+            const nc = document.getElementById('nextCanvas');
+            const nctx = nc.getContext('2d');
+            const cell = 16;
+            nctx.fillStyle = '#000';
+            nctx.fillRect(0, 0, nc.width, nc.height);
+            const shape = nextPiece.piece;
+            const offX = (nc.width - shape[0].length * cell) / 2;
+            const offY = (nc.height - shape.length * cell) / 2;
+            shape.forEach((row, y) => row.forEach((val, x) => {
+                if (val) {
+                    nctx.fillStyle = nextPiece.color;
+                    nctx.fillRect(offX + x * cell, offY + y * cell, cell - 1, cell - 1);
+                }
+            }));
+        }
+
+        function draw() {
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            board.forEach((row, y) => row.forEach((val, x) => {
+                if (val) { ctx.fillStyle = val; ctx.fillRect(x * grid, y * grid, grid - 1, grid - 1); }
+            }));
+            currentPiece.piece.forEach((row, y) => row.forEach((val, x) => {
+                if (val) { ctx.fillStyle = currentPiece.color; ctx.fillRect((currentPiece.x + x) * grid, (currentPiece.y + y) * grid, grid - 1, grid - 1); }
+            }));
+        }
+
+        function update(time = 0) {
+            if (isPaused || !gameStarted) return;
+            if (!lastTime) lastTime = time;
+            const dt = time - lastTime;
+            lastTime = time;
+            dropCounter += dt;
+            if (dropCounter > fallSpeed) { softDrop(); dropCounter = 0; }
+            draw();
+            rafId = requestAnimationFrame(update);
+        }
+
+        function resetGame() {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            if (rafId) cancelAnimationFrame(rafId);
+            board = createBoard(cols, rows);
+            score = 0; lines = 0; level = 1; fallSpeed = 1000;
+            dropCounter = 0; lastTime = 0;
+            currentPiece = nextPiece; nextPiece = createPiece(); drawNext();
+            isPaused = false;
+            gameStarted = true;
+            updateUI();
+            document.getElementById('overlay').style.display = 'none';
+            startMusic();
+            rafId = requestAnimationFrame(update);
+        }
+
+        document.addEventListener('keydown', e => {
+            if (['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp', ' '].includes(e.key)) {
+                e.preventDefault();
+            }
+            if (e.key === 'm' || e.key === 'M') { cycleSoundStyle(); return; }
+            if (!gameStarted) return;
+            if (e.key === 'p' || e.key === 'P') {
+                isPaused = !isPaused;
+                if (!isPaused) {
+                    lastTime = performance.now();
+                    rafId = requestAnimationFrame(update);
+                }
+                return;
+            }
+            if (isPaused) return;
+            if (e.key === 'ArrowLeft') move(-1);
+            if (e.key === 'ArrowRight') move(1);
+            if (e.key === 'ArrowDown' || e.key === 's') softDrop();
+            if (e.key === 'ArrowUp' || e.key === 'w') rotate();
+            if (e.key === ' ') hardDrop();
+        });
+
+        document.getElementById('startButton').addEventListener('click', resetGame);
+        document.getElementById('restartButton').addEventListener('click', resetGame);
+
+        draw();
+        drawNext();
+    </script>
+</body>
+</html>
